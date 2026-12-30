@@ -7,6 +7,7 @@ bmod
 cdot
 centroid
 centroids
+CMD
 conda
 contrib
 cpp
@@ -18,6 +19,7 @@ emeans
 emeansR
 emeansRcpp
 Eq
+español
 et
 faiss
 Faiss
@@ -52,8 +54,11 @@ PCM
 Picard
 qquad
 quantizer
+README
+Resumen
 reticulate
 rng
+Rtools
 rVert
 subduction
 Szilvasy
@@ -64,3 +69,4 @@ ulp
 unif
 Vassilvitskii
 withinss
+Xcode

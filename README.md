@@ -38,6 +38,10 @@ the reference implementation in [Faiss](https://github.com/facebookresearch/fais
 ## Install
 
 ```r
+# From CRAN, once the package is available there
+install.packages("emeansRcpp")
+
+# From GitHub
 # install.packages("remotes")
 remotes::install_github("coforfe/emeansRcpp", build_vignettes = TRUE)
 ```
@@ -45,8 +49,7 @@ remotes::install_github("coforfe/emeansRcpp", build_vignettes = TRUE)
 The package contains C++ code, so you need a compiler:
 [Rtools](https://cran.r-project.org/bin/windows/Rtools/) on Windows or the Xcode command line
 tools on macOS. Building the guide also needs the suggested packages; drop
-`build_vignettes = TRUE` for a lighter installation. The package is not on CRAN yet: a submission is
-in preparation.
+`build_vignettes = TRUE` for a lighter installation.
 
 ## Quick tour
 

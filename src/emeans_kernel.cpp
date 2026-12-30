@@ -219,3 +219,9 @@ List sum_squares(const NumericMatrix& X, const NumericMatrix& C,
   }
   return List::create(_["withinss"] = within, _["totss"] = total);
 }
+
+// Native routines can only be called through their registered symbols.
+// [[Rcpp::init]]
+void force_registered_symbols(DllInfo* dll) {
+  R_forceSymbols(dll, TRUE);
+}

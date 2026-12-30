@@ -26,6 +26,10 @@ implementación de referencia incluida en [Faiss](https://github.com/facebookres
 ## Instalación
 
 ```r
+# Desde CRAN, cuando esté disponible allí
+install.packages("emeansRcpp")
+
+# Desde GitHub
 # install.packages("remotes")
 remotes::install_github("coforfe/emeansRcpp", build_vignettes = TRUE)
 ```
@@ -33,8 +37,7 @@ remotes::install_github("coforfe/emeansRcpp", build_vignettes = TRUE)
 El paquete contiene código C++ y necesita un compilador:
 [Rtools](https://cran.r-project.org/bin/windows/Rtools/) en Windows o las herramientas de línea de
 comandos de Xcode en macOS. Para generar la guía hacen falta también los paquetes sugeridos; sin
-`build_vignettes = TRUE` la instalación es más ligera. El paquete todavía no está en CRAN: el envío
-está en preparación.
+`build_vignettes = TRUE` la instalación es más ligera.
 
 ## Un primer ejemplo
 

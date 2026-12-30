@@ -1,8 +1,10 @@
-# emeansRcpp (development version)
+# emeansRcpp 1.0.2
 
+* Native routines can only be called through their registered symbols
+  (`R_forceSymbols()`), as the checks of R-devel now recommend. No change in
+  results.
 * The package has a logo, a README and a public repository:
-  <https://github.com/coforfe/emeansRcpp> (`URL` and `BugReports` fields). No
-  change in behavior.
+  <https://github.com/coforfe/emeansRcpp> (`URL` and `BugReports` fields).
 
 # emeansRcpp 1.0.1
 

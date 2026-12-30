@@ -1,7 +1,7 @@
 Package: emeansRcpp
 Type: Package
 Title: Fast Mini-Batch k-Means Clustering with Exponential Moving Averages
-Version: 1.0.1.9000
+Version: 1.0.2
 Authors@R: c(
     person("Carlos", "Ortega", email = "cof@qualityexcellence.es",
            role = c("aut", "cre")),
