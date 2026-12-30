@@ -1,0 +1,310 @@
+<!-- README.md is generated from README.Rmd: edit this file and, with the package installed, run
+     Rscript -e 'knitr::knit("README.Rmd")' -->
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.path = "man/figures/README-",
+                      dev = "png", dpi = 160, fig.width = 7.5, fig.height = 4, message = FALSE)
+options(emeansRcpp.threads = 2)
+suppressPackageStartupMessages({library(emeansRcpp); library(ggplot2); library(patchwork)})
+theme_set(theme_minimal(base_size = 12) + theme(panel.grid.minor = element_blank()))
+COL_EM <- "#0f6c8d"; COL_KM <- "#5b6770"
+look <- theme(plot.title = element_text(face = "bold", size = 15, colour = "#0f3b57"),
+              plot.subtitle = element_text(size = 11.5, colour = "#4a5a66"),
+              plot.background = element_rect(fill = "white", colour = NA))
+ext <- function(f) system.file("extdata", f, package = "emeansRcpp")
+img <- function(name, alt, width = "85%") knitr::asis_output(sprintf(
+  '<p align="center">\n<img src="man/figures/README-%s-1.png" width="%s" alt="%s" />\n</p>\n', name, width, alt))
+big <- function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+```
+
+# emeansRcpp <img src="man/figures/logo.png" align="right" height="190" alt="emeansRcpp logo" />
+
+<!-- badges: start -->
+[![R-CMD-check](https://github.com/coforfe/emeansRcpp/actions/workflows/R-CMD-check.yaml/badge.svg)](https://github.com/coforfe/emeansRcpp/actions/workflows/R-CMD-check.yaml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-1d6f9a.svg)](https://github.com/coforfe/emeansRcpp/blob/main/LICENSE.md)
+<!-- badges: end -->
+
+**k-means for large data, in a few passes.** emeansRcpp brings to R
+*e-means*, the mini-batch k-means published by Meta FAIR in 2026
+([Bessa et al.](https://doi.org/10.48550/arXiv.2611.09501)). It is an R port, with a C++ engine, of
+the reference implementation in [Faiss](https://github.com/facebookresearch/faiss).
+
+- **Fast.** Centroids move after every batch, not once per pass, so large problems need few passes.
+- **Familiar.** The result is a `kmeans` object: code written for `kmeans()` keeps working.
+- **Complete.** Fractional passes, cosine similarity, random subsets and data larger than memory.
+- **Checked.** With the same random numbers it gives the same results as the Python reference.
+
+<br clear="right" />
+
+```{r hero-data, include = FALSE}
+set.seed(1)
+centers6 <- rbind(c(-6, -4), c(-5, 5), c(0, 0), c(5, 6), c(6, -5), c(1, -8))
+X1 <- centers6[sample.int(6, 3000, replace = TRUE), ] + matrix(rnorm(3000 * 2, sd = 1.2), ncol = 2)
+set.seed(11)
+start <- X1[sample.int(nrow(X1), 6), ]
+set.seed(11)
+trace_em <- emeans(X1, k = 6, nepochs = 3, init = start, trace_every = 1)
+trace_ll <- lloyd_kmeans(X1, start, iter = 10, keep_history = TRUE)
+
+simulate_embeddings <- function(n, d = 32, m = 400, dim_int = 4, seed = 1) {
+  set.seed(seed)
+  comp <- sample.int(m, n, replace = TRUE, prob = rgamma(m, 2))
+  x <- matrix(rnorm(m * d), m)[comp, ] + 0.05 * matrix(rnorm(n * d), n)
+  for (j in unique(comp)) {
+    i <- which(comp == j)
+    basis <- matrix(rnorm(dim_int * d), dim_int) / sqrt(d)
+    x[i, ] <- x[i, ] + matrix(rnorm(length(i) * dim_int), ncol = dim_int) %*% basis
+  }
+  x
+}
+V <- simulate_embeddings(22000)
+train <- V[1:20000, ]; test <- V[20001:22000, ]
+set.seed(10)
+start128 <- train[sample.int(nrow(train), 128), ]
+curve_km <- lloyd_kmeans(train, start128, iter = 26)$mse[-1]      # after 1..25 iterations
+curve_em <- sapply(1:5, function(T) {
+  set.seed(10); cluster_mse(train, emeans(train, 128, nepochs = T, init = start128)$centers)
+})
+```
+
+```{r hero, include = FALSE, fig.width = 11, fig.height = 4.9}
+to_long <- function(C, step, method) data.frame(step = step, cluster = factor(seq_len(nrow(C))),
+                                                x = C[, 1], y = C[, 2], method = method)
+m_ll <- "k-means: 10 passes"
+m_em <- sprintf("e-means: %d batches in 3 passes", trace_em$recipe$total_steps)
+paths <- rbind(
+  to_long(start, 0, m_ll),
+  do.call(rbind, Map(to_long, trace_ll$history, seq_along(trace_ll$history), m_ll)),
+  to_long(start, 0, m_em),
+  do.call(rbind, lapply(trace_em$snapshots, function(s) to_long(s$centers, s$step, m_em))))
+paths$method <- factor(paths$method, levels = c(m_ll, m_em))
+ends <- do.call(rbind, lapply(split(paths, list(paths$method, paths$cluster)), function(d)
+  d[which.max(d$step), ]))
+p1 <- ggplot(paths, aes(x, y, colour = cluster)) +
+  geom_point(data = data.frame(x = X1[, 1], y = X1[, 2]), aes(x, y), inherit.aes = FALSE,
+             colour = "grey87", size = 0.35) +
+  geom_path(linewidth = 0.7) + geom_point(data = ends, size = 3) +
+  facet_wrap(~method) + coord_equal() +
+  scale_x_continuous(breaks = c(-5, 0, 5)) + scale_y_continuous(breaks = c(-10, -5, 0, 5)) +
+  scale_colour_brewer(palette = "Dark2", guide = "none") +
+  labs(title = "k-means jumps, e-means takes many short steps",
+       subtitle = "Path of six centroids from the same starting points\n", x = NULL, y = NULL) +
+  theme(strip.text = element_text(size = 11.5, colour = "#1d2b36")) + look
+curves <- rbind(data.frame(pass = 1:25, mse = curve_km, method = "k-means (Lloyd)"),
+                data.frame(pass = 1:5, mse = curve_em, method = "e-means"))
+p2 <- ggplot(curves, aes(pass, mse, colour = method)) +
+  geom_hline(yintercept = curve_km[25], linetype = "dashed", colour = COL_KM) +
+  geom_line(linewidth = 1) + geom_point(size = 2.2) +
+  scale_colour_manual(values = c("k-means (Lloyd)" = COL_KM, "e-means" = COL_EM), name = NULL) +
+  labs(title = "Fewer passes for the same error",
+       subtitle = "20,000 vectors, 128 groups\nDashed: k-means after 25 passes",
+       x = "Passes over the data", y = "Mean squared error") +
+  theme(legend.position = "inside", legend.position.inside = c(0.8, 0.85)) + look
+(p1 | p2) + plot_layout(widths = c(1.45, 1)) &
+  theme(plot.background = element_rect(fill = "white", colour = NA))
+```
+
+`r img("hero", "Left: paths of six centroids; k-means takes a few long jumps and e-means many short steps, and both end in the same place. Right: error against passes; e-means goes below the 25-pass error of k-means in a few passes", "100%")`
+
+[Install](#install) · [Quick tour](#quick-tour) · [Choose a function](#which-function-do-i-need) ·
+[Same results as Python](#same-results-as-the-python-reference) · [Limits](#good-to-know) ·
+[The guide](#the-guide) · [Resumen en español](https://github.com/coforfe/emeansRcpp/blob/main/pkgdown/es/README.md)
+
+## Install
+
+```r
+# install.packages("remotes")
+remotes::install_github("coforfe/emeansRcpp", build_vignettes = TRUE)
+```
+
+The package contains C++ code, so you need a compiler:
+[Rtools](https://cran.r-project.org/bin/windows/Rtools/) on Windows or the Xcode command line
+tools on macOS. Building the guide also needs the suggested packages; drop
+`build_vignettes = TRUE` for a lighter installation. The package is not on CRAN yet: a submission is
+in preparation.
+
+## Quick tour
+
+### 1. Find groups
+
+Give the data, the number of groups and the number of passes. The batch size and the step are
+chosen for you. Here, 3,000 points around six centers:
+
+```{r fit}
+library(emeansRcpp)
+
+set.seed(1)
+centers <- rbind(c(-6, -4), c(-5, 5), c(0, 0), c(5, 6), c(6, -5), c(1, -8))
+x <- centers[sample.int(6, 3000, replace = TRUE), ] + matrix(rnorm(6000, sd = 1.2), ncol = 2)
+
+set.seed(11)
+fit <- emeans(x, k = 6, nepochs = 3)
+fit$size
+round(fit$centers, 2)
+```
+
+These are the points of the figure at the top of the page.
+
+### 2. Use it like kmeans()
+
+The fit has the components of `kmeans()`, and `predict()` assigns new rows:
+
+```{r kmeans-like}
+class(fit)
+fit$betweenss / fit$totss                                 # variance explained by the groups
+predict(fit, rbind(c(5, 5), c(0, -8)), distance = TRUE)   # squared distance
+```
+
+### 3. Large problems: fewer passes
+
+Search systems summarize many vectors with hundreds of centroids. Take 20,000 vectors of
+dimension 32 (`train`) and 128 groups. From the same start, k-means reaches an error of
+`r sprintf("%.4f", curve_km[25])` after 25 passes; e-means reaches
+`r sprintf("%.4f", curve_em[2])` after two and `r sprintf("%.4f", curve_em[3])` after three.
+
+```r
+fit <- emeans(train, k = 128, nepochs = 3)
+```
+
+### 4. Data that do not fit in memory
+
+You supply the rows; the algorithm asks for the size of the next batch. Here the rows come from a
+matrix, but they could come from a file or a database:
+
+```{r stream}
+s <- emeans_begin(n = nrow(x), init = x[1:6, ], nepochs = 2)
+for (rows in s$recipe$epoch_rows) {                # one turn per pass
+  done <- 0
+  while (done < rows) {
+    b <- emeans_status(s)$expected_batch           # rows of the next batch
+    emeans_accumulate(s, x[done + seq_len(b), ])
+    emeans_update(s)
+    done <- done + b
+  }
+  emeans_end_epoch(s)
+}
+streamed <- emeans_finalize(s)
+dim(streamed$centers)
+```
+
+### 5. Data with outliers
+
+A few very distant points can be absorbed by a large group. A k-means++ start, without revival of
+small clusters, usually keeps them apart:
+
+```{r outliers}
+set.seed(101)
+y <- rbind(matrix(rnorm(12000, mean = 0,  sd = 0.5), ncol = 6),
+           matrix(rnorm(12000, mean = 8,  sd = 0.5), ncol = 6),
+           matrix(rnorm(90,    mean = 50, sd = 0.1), ncol = 6))   # 15 outliers
+
+emeans(y, 3, nepochs = 3)$size
+emeans(y, 3, nepochs = 3, init = kmeanspp_init(y, 3), unused_threshold = 0)$size
+```
+
+## Which function do I need?
+
+| Question | Function |
+|:--|:--|
+| Group the rows of a matrix | `emeans()` |
+| See the batch size, the step and the plan before fitting | `emeans_recipe()` |
+| Group by cosine similarity | `emeans(..., spherical = TRUE)` with rows of unit norm |
+| Train on a random subset | `emeans(..., max_points_per_centroid = 256)` |
+| Train on data that arrive in chunks | `emeans_begin()`, `emeans_accumulate()`, `emeans_update()`, `emeans_end_epoch()`, `emeans_finalize()` |
+| Choose a better start | `kmeanspp_init()` |
+| Assign new rows and measure the error | `predict()`, `nearest_centroid()`, `cluster_mse()` |
+| Compare with k-means | `lloyd_kmeans()` |
+| Repeat the results of Python | `emeans(..., rng = rng_numpy(seed))` |
+| Read the algorithm in plain R | `emeans(..., engine = "R")` |
+
+## Same results as the Python reference
+
+```{r opts, include = FALSE}
+o <- read.csv(ext("equivalence_options.csv"))
+stopifnot(all(o$same_plan), all(o$same_na_rows), all(o$revivals_python == o$revivals_r))
+```
+
+The second part of the guide compares the port with `NumpyEmeans`, the reference implementation of
+the authors in Faiss:
+
+- **Same random numbers:** in `r nrow(o)` configurations that cover its options, at least
+  `r sprintf("%.3f%%", 100 * floor(1e5 * min(o$same_labels)) / 1e5)` of the labels match and no coordinate
+  of a centroid differs by more than `r sprintf("%.0e", max(o$max_abs_center_diff))`. Python works in single precision
+  and R in double.
+- **Speed:** median seconds with 64 columns and all the threads of the machine:
+
+```{r speed, echo = FALSE}
+b <- read.csv(ext("benchmark.csv"))
+b <- b[b$implementation %in% c("emeans (cpp engine)", "NumpyEmeans", "lloyd_kmeans (cpp engine)",
+                               "faiss.Kmeans") & b$case %in% c("B", "C", "D", "E"), ]
+b <- b[b$method == "Lloyd" | b$passes == 3, ]
+m <- aggregate(seconds ~ case + n + k + method + language, b, median)
+get <- function(cs, me, la) m$seconds[m$case == cs & m$method == me & m$language == la]
+cs <- c("B", "C", "D", "E")
+tb <- data.frame(
+  Rows = big(sapply(cs, function(i) m$n[m$case == i][1])),
+  Groups = big(sapply(cs, function(i) m$k[m$case == i][1])),
+  e1 = sapply(cs, get, "e-means", "R"), e2 = sapply(cs, get, "e-means", "Python"),
+  l1 = sapply(cs, get, "Lloyd", "R"), l2 = sapply(cs, get, "Lloyd", "Python"))
+tb[3:6] <- lapply(tb[3:6], function(v) sprintf("%.1f", v))
+names(tb) <- c("Rows", "Groups", "e-means, 3 passes: emeansRcpp", "e-means, 3 passes: Python",
+               "k-means, 25 passes: emeansRcpp", "k-means, 25 passes: Faiss")
+knitr::kable(tb, format = "pipe", align = "c", row.names = FALSE)
+```
+
+Measured once per case (three times in the first) on an Apple M2 Max with R 4.5.3 and Python 3.11,
+using version 0.1.0 of the package. Times change with the machine and between runs. The guide also shows the errors
+reached and the fits with one and two passes.
+
+If you come from Python, the translation is direct:
+
+| `faiss.contrib.e_means` (Python) | emeansRcpp |
+|:--|:--|
+| `em = NumpyEmeans(d, k, nepochs=3, seed=1)`<br>`C, labels = em.train(x)` | `fit <- emeans(x, k, nepochs = 3, rng = rng_numpy(1))`<br>`fit$centers`, `fit$last_pass_cluster` |
+| `em.assign(x_new)` | `predict(fit, x_new, distance = TRUE)` |
+| `em.obj`, `em.iteration_stats` | `fit$obj`, `fit$iteration_stats` |
+| `em.begin(n, C0)`, `em.accumulate(x_b)`, `em.update(stats)` | `s <- emeans_begin(n, C0)`, `emeans_accumulate(s, x_b)`, `emeans_update(s)` |
+
+## Good to know
+
+- **It pays off on large problems.** With few rows, or in two dimensions, `kmeans()` is enough and simpler.
+- **It has local minima, like k-means.** Start with `kmeanspp_init()`, or try several seeds and keep
+  the fit with the lowest `tot.withinss`.
+- **You choose the number of groups.** e-means does not suggest it.
+- **Scale the columns** when their units differ: distances depend on them.
+- **The order matters with chunks.** Each batch should be a random sample; shuffle a sorted file first.
+- **Not included:** GPU support and single-precision storage. R works in double precision.
+
+The help page `?"emeansRcpp-package"` lists the differences from the CRAN package
+[emeans](https://CRAN.R-project.org/package=emeans), which implements the basic algorithm.
+
+## The guide
+
+`vignette("emeansRcpp")` opens it, if you installed the package with its vignettes
+([source](https://github.com/coforfe/emeansRcpp/blob/main/vignettes/emeansRcpp.Rmd)). It has two tabs:
+
+| Part 1. How to use emeansRcpp | Part 2. Comparison with the Python reference |
+|:--|:--|
+| Minimal ideas and a first fit, step by step | How the port is built, line by line of the algorithm |
+| What happens inside: recipe, batches and steps | Same random numbers, same result |
+| Case A: reducing the colors of an image | Every option of the reference |
+| Case B: many vectors, many groups | Following a divergence batch by batch |
+| When the start fails | Independent random numbers |
+| Working like `kmeans()`, and every option | Speed, up to three million vectors |
+| Data that does not fit in memory | Translating Python code |
+| Tips, common mistakes and exercises | Summary, glossary and references |
+
+Questions and bugs: [open an issue](https://github.com/coforfe/emeansRcpp/issues).
+
+## Credits
+
+emeansRcpp is written by Carlos Ortega. It is an independent port, not affiliated with Meta or with
+the authors of e-means, whose reference implementation is MIT-licensed
+([details](https://github.com/coforfe/emeansRcpp/blob/main/inst/COPYRIGHTS)). If you use the method,
+please cite their paper:
+
+> Bessa, S., Mazaré, P.-E., Szilvasy, G., Touvron, H., Picard, D., Douze, M. and Jégou, H. (2026).
+> e-means: outperforming k-means (in one-tenth the epochs).
+> [doi:10.48550/arXiv.2611.09501](https://doi.org/10.48550/arXiv.2611.09501)
+
+MIT © Carlos Ortega and Meta Platforms, Inc. and affiliates.

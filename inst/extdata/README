@@ -1,0 +1,10 @@
+Files used by vignette('emeansRcpp', package = 'emeansRcpp').
+
+Produced on the machine described in benchmark_environment.csv by running,
+in a single R session with Python embedded through reticulate:
+  * equivalence_*.csv: emeansRcpp against NumpyEmeans (faiss/contrib/e_means);
+    equivalence_options.csv covers every option of the reference.
+  * benchmark*.csv: e-means and Lloyd's algorithm in R (emeansRcpp) and Python
+    (NumpyEmeans, faiss.Kmeans) on synthetic data, d = 64.
+The 'Image (RGB)' case uses china.jpg from scikit-learn (CC BY 2.0); only
+summary numbers are stored here, not the image.

@@ -1,0 +1,13 @@
+^.*\.Rproj$
+^\.Rproj\.user$
+^README\.Rmd$
+^cran-comments\.md$
+^CRAN-SUBMISSION$
+^\.claude$
+^doc$
+^Meta$
+^docs$
+^pkgdown$
+^\.github$
+^\.gitignore$
+^LICENSE\.md$

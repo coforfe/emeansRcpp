@@ -1,0 +1,15 @@
+.Rproj.user
+.Rhistory
+.RData
+.DS_Store
+docs/
+inst/doc
+doc/
+Meta/
+vignettes/*.html
+!vignettes/tabs.html
+*.tar.gz
+*.Rcheck/
+src/*.o
+src/*.so
+src/*.dll

@@ -1,0 +1,1101 @@
+---
+title: "emeansRcpp: e-means clustering in R"
+subtitle: "A didactic usage guide and a comparison with the Python reference implementation (Faiss)"
+author: "Carlos Ortega"
+output:
+  rmarkdown::html_document:
+    theme: cosmo
+    highlight: tango
+    css: emeansRcpp.css
+    includes:
+      after_body: tabs.html
+    fig_width: 7.2
+    fig_height: 4.3
+    fig_retina: 1
+vignette: >
+  %\VignetteIndexEntry{emeansRcpp: usage guide and comparison with the Python reference}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.align = "center", dpi = 96,
+                      out.width = "100%")
+options(emeansRcpp.threads = 2)   # CRAN policy: at most two threads in vignettes
+library(emeansRcpp)
+library(ggplot2)
+theme_set(theme_minimal(base_size = 12) +
+            theme(plot.title = element_text(face = "bold"), legend.position = "bottom",
+                  panel.grid.minor = element_blank()))
+COL_R <- "#2166ac"; COL_PY <- "#e6a100"           # one colour per language
+COL_EM <- "#0f6c8d"; COL_KM <- "#5b6770"          # one colour per method
+ext <- function(f) system.file("extdata", f, package = "emeansRcpp")
+tab <- function(df, ...) knitr::kable(df, format = "html", escape = FALSE, align = "c", ...)
+```
+
+<div class="box box-key">
+**In one sentence.** `emeansRcpp` brings to R **e-means**, the clustering algorithm published by
+Meta FAIR in 2026 (Bessa et al.): it finds the same kind of groups as k-means but, instead of
+moving the centroids once per pass over the data, it moves them after every small batch, so that
+**one to three passes are usually enough where k-means needs ten to twenty-five**.
+</div>
+
+This vignette has **two parts**, one per tab:
+
+* **Part 1 · How to use emeansRcpp.** A didactic guide, from the idea to complete cases: how e-means
+  works, a first fit step by step, what happens inside, reducing the colors of an image, summarizing
+  many high-dimensional vectors, what to do when the starting point fails, how to use the result as a
+  `kmeans()` object, every option of the reference implementation (fractional passes, spherical
+  clustering, training subsets) and how to train on data that does not fit in memory.
+* **Part 2 · Comparison with the Python reference.** How the port was validated against
+  `NumpyEmeans`, the official implementation in 'Faiss': agreement of the results with the same and
+  with different random numbers, for every option of the reference, and speed up to three million
+  vectors.
+
+At the beginning of each tab, an index links to its sections; the glossary and the references come
+after the tabs.
+
+# Guide and comparison {.tabset}
+
+## Part 1 · How to use emeansRcpp
+
+**In this part:** [1 · Who it is for](#p1-1) · [2 · Minimal ideas](#p1-2) ·
+[3 · A first fit, step by step](#p1-3) · [4 · What happens inside](#p1-4) ·
+[5 · Case A: the colors of an image](#p1-5) · [6 · Case B: many vectors, many groups](#p1-6) ·
+[7 · When the start fails](#p1-7) · [8 · Working like kmeans()](#p1-8) ·
+[9 · Every option of the reference](#p1-9) · [10 · Data that does not fit in memory](#p1-10) ·
+[11 · Reproducibility](#p1-11) · [12 · Tips, common mistakes and exercises](#p1-12).
+
+### 1 · Who it is for and what you will learn {#p1-1}
+
+**Audience.** People who already use k-means in R (`kmeans()`) and want to cluster larger data in
+fewer passes. No knowledge of Python or of the paper is needed.
+
+**After this part you will know:**
+
+1. what e-means changes with respect to k-means, and why it needs fewer passes;
+2. how to fit it, read the result and assign new points;
+3. how to choose the number of groups and passes, and when e-means is (and is not) worth it;
+4. how to plug the result into code written for `kmeans()`, cluster directions (cosine similarity)
+   and train on data read in chunks;
+5. every function of the package and its key arguments.
+
+| Function | What it is for | Key arguments |
+|---|---|---|
+| `emeans(x, k, nepochs)` | Cluster with e-means; the result is also a `kmeans` object | `init`, `spherical`, `max_points_per_centroid`, `final_assign`, `unused_threshold`, `batch_law`, `batch_size`, `alpha0`, `engine`, `threads`, `verbose`, `trace_every`, `rng` |
+| `predict(fit, newdata)` | Assign points to the nearest centroid | `distance`, `engine`, `threads` |
+| `fitted(fit)` | Centroid (or group) of each training point, as for `kmeans()` | `method` |
+| `emeans_begin()`, `emeans_accumulate()`, `emeans_update()`, `emeans_end_epoch()`, `emeans_finalize()` | Train step by step on data supplied in chunks | `emeans_status()`, `emeans_current_centroids()` |
+| `cluster_mse(x, centers)` | Quality of some centroids (mean squared error) | `engine`, `threads` |
+| `nearest_centroid(x, centers)` | Label and distance to the nearest centroid | `engine`, `threads` |
+| `emeans_recipe(n, k, d, nepochs)` | The batch and step that e-means will choose | `batch_law`, `batch_size`, `alpha0` |
+| `emeans_alpha(alpha0, step, total)` | The cosine step schedule | — |
+| `lloyd_kmeans(x, centers, iter)` | Classical k-means (Lloyd), for comparison | `keep_history`, `engine` |
+| `kmeanspp_init(x, k)` | Well spread initial centroids (k-means++) | — |
+| `rng_r()`, `rng_numpy(seed)` | Where the random numbers come from | — |
+
+### 2 · Minimal ideas {#p1-2}
+
+**Centroids and error.** k-means summarizes $n$ points with $k$ representatives (*centroids*);
+each point belongs to the group of its nearest centroid. The quality of the summary is the **mean
+squared error** (MSE), the average squared distance from each point to its centroid:
+
+$$
+\mathrm{MSE} = \frac{1}{n}\sum_{i=1}^{n} \min_{j}\, \lVert x_i - c_j \rVert^2 .
+$$
+
+**k-means (Lloyd).** It repeats two steps: assign **all** points to their nearest centroid, then
+move each centroid to the mean of its points. Each repetition is one **pass** over the data, so
+centroids move only once per pass.
+
+**e-means.** It moves the centroids **after every batch** of a few hundred or thousand points. Four
+ingredients keep so many small moves stable:
+
+<div class="text-table">
+
+| Ingredient | What it does | In `emeans()` |
+|---|---|---|
+| Exponential moving averages | Each cluster keeps a mass $N_j$ and a sum $S_j$ that slowly forget the past; the centroid is $S_j/N_j$ | automatic |
+| Cosine schedule | The step $\alpha$ starts large and decreases smoothly to 10% of its initial value | automatic; `alpha0` fixes it |
+| Revival | Every 5 batches, a nearly empty cluster is relocated by splitting a crowded one | `unused_threshold` |
+| Last-pass mean | At the end, each centroid becomes the exact mean of its points in the last pass | automatic |
+| Scaling laws | The batch size and the initial step come from formulas fitted by the authors | `batch_law`, `batch_size`, `alpha0` |
+
+</div>
+
+After a batch in which cluster $j$ receives $n_j$ points whose sum is $s_j$:
+
+$$
+N_j \leftarrow \gamma N_j + (1-\gamma)\, n_j, \qquad
+S_j \leftarrow \gamma S_j + (1-\gamma)\, s_j, \qquad
+c_j = S_j / N_j ,\qquad \gamma = 1 - \alpha .
+$$
+
+<div class="box box-key">
+**Key idea.** One pass of e-means costs about the same as one pass of k-means (assigning every point
+to its centroid). The gain is that e-means **makes much better use of each pass**, because it moves
+the centroids many times along the way.
+</div>
+
+### 3 · A first fit, step by step {#p1-3}
+
+We simulate 3,000 points in the plane around 6 centers, so we know there are 6 groups.
+
+```{r p3-data}
+set.seed(1)
+centers6 <- rbind(c(-6, -4), c(-5, 5), c(0, 0), c(5, 6), c(6, -5), c(1, -8))
+X1 <- centers6[sample.int(6, 3000, replace = TRUE), ] +
+  matrix(rnorm(3000 * 2, sd = 1.2), ncol = 2)
+```
+
+To fit, give the data, the number of groups and the number of passes, after fixing the seed:
+
+```{r p3-fit}
+set.seed(11)
+fit <- emeans(X1, k = 6, nepochs = 3)
+fit
+```
+
+**How to read it.** The first line gives the size of each group, as `kmeans()` does. The second is
+the **recipe**: `r fit$recipe$nepochs` passes, batches of `r fit$recipe$batch_size` points and an
+initial step $\alpha_0$ of `r round(fit$recipe$alpha0, 3)`, from the *`r fit$recipe$batch_law`* law
+(used in low dimension); the centroids moved `r fit$recipe$total_steps` times (once per batch), no
+cluster was revived (revival is off by design in two dimensions) and it took a fraction of a
+second. The third line is the familiar summary of `kmeans()`: the share of the total variance
+explained by the groups. The last one lists the components of the result.
+
+```{r p3-object}
+fit$centers                   # one centroid per row
+fit$size                      # points per group
+labels <- fit$cluster         # group of each point (exact assignment to the final centroids)
+identical(unname(labels), predict(fit, X1))
+cluster_mse(X1, fit$centers)  # the same as fit$tot.withinss / nrow(X1)
+```
+
+An MSE of `r round(cluster_mse(X1, fit$centers), 3)` means that points lie about
+`r round(sqrt(cluster_mse(X1, fit$centers)), 2)` units from their centroid, close to the spread used
+to simulate them ($\sqrt{2}\cdot 1.2 \approx 1.7$).
+
+```{r p3-plot, fig.height = 4.4}
+ggplot(data.frame(x = X1[, 1], y = X1[, 2], group = factor(labels)), aes(x, y)) +
+  geom_point(aes(colour = group), size = 0.7, alpha = 0.5, show.legend = FALSE) +
+  geom_point(data = data.frame(x = fit$centers[, 1], y = fit$centers[, 2]),
+             shape = 4, size = 4, stroke = 1.6, colour = "#24323d") +
+  scale_colour_brewer(palette = "Dark2") + coord_equal() +
+  labs(title = "e-means finds the 6 groups", subtitle = "crosses: centroids", x = "x1", y = "x2")
+```
+
+<div class="box box-tip">
+**Minimal recipe.** `set.seed()`, then `fit <- emeans(x, k, nepochs = 2 to 5)`; then
+`fit$cluster` for the labels, `predict(fit, new_x)` for new points and `cluster_mse(x, fit$centers)`
+for the quality.
+</div>
+
+### 4 · What happens inside {#p1-4}
+
+**The recipe.** `emeans_recipe()` shows the batch and the step before fitting:
+
+```{r p4-recipe}
+cases <- expand.grid(n = c(1e4, 1e5, 1e6), k = c(256, 1024), d = c(3, 64))
+recipe <- t(mapply(function(n, k, d) unlist(emeans_recipe(n, k, d, nepochs = 3)[
+  c("batch_law", "batch_size", "alpha0", "steps_per_pass")]), cases$n, cases$k, cases$d))
+cases <- cbind(cases, recipe)
+cases$alpha0 <- round(as.numeric(cases$alpha0), 3)
+tab(cases, caption = "Automatic recipe with 3 passes")
+```
+
+The batch grows almost in proportion to $n$; with more groups the initial step is smaller; in low
+dimension ($d \le 16$) the *quality* law chooses batches 8 times smaller, hence more moves.
+
+**How the centroids move.** From the **same starting points**, `trace_every = 1` keeps the
+e-means centroids after every batch and `lloyd_kmeans(..., keep_history = TRUE)` keeps the k-means
+centroids after every pass.
+
+```{r p4-trace}
+set.seed(11)
+start <- X1[sample.int(nrow(X1), 6), ]
+set.seed(11)
+trace_em <- emeans(X1, k = 6, nepochs = 3, init = start, trace_every = 1)
+trace_ll <- lloyd_kmeans(X1, start, iter = 10, keep_history = TRUE)
+```
+
+```{r p4-paths, fig.height = 4.6}
+to_long <- function(C, step, method) data.frame(step = step, cluster = factor(seq_len(nrow(C))),
+                                                x = C[, 1], y = C[, 2], method = method)
+m_ll <- "k-means: 10 passes"
+m_em <- sprintf("e-means: %d batches in 3 passes", trace_em$recipe$total_steps)
+paths <- rbind(
+  to_long(start, 0, m_ll),
+  do.call(rbind, Map(to_long, trace_ll$history, seq_along(trace_ll$history), m_ll)),
+  to_long(start, 0, m_em),
+  do.call(rbind, lapply(trace_em$snapshots, function(s) to_long(s$centers, s$step, m_em))))
+ends <- do.call(rbind, lapply(split(paths, list(paths$method, paths$cluster)), function(d)
+  d[c(which.min(d$step), which.max(d$step)), ]))
+ggplot(paths, aes(x, y, colour = cluster)) +
+  geom_point(data = data.frame(x = X1[, 1], y = X1[, 2]), aes(x, y), inherit.aes = FALSE,
+             colour = "grey85", size = 0.4) +
+  geom_path(linewidth = 0.6) +
+  geom_point(data = ends, size = 2.6) +
+  facet_wrap(~method) + coord_equal() +
+  scale_colour_brewer(palette = "Dark2", guide = "none") +
+  labs(title = "k-means jumps; e-means moves in many short steps", x = "x1", y = "x2")
+```
+
+The fit keeps two logs: `steps`, one row per batch, and `iteration_stats`, one row per pass (the
+same fields as in the reference implementation, see [section 9](#p1-9)).
+
+```{r p4-logs, fig.height = 3.6}
+head(trace_em$steps, 3)
+trace_em$iteration_stats
+ggplot(trace_em$steps, aes(step, batch_mse)) +
+  geom_point(colour = COL_EM, alpha = 0.4, size = 0.8) +
+  geom_line(aes(y = alpha * max(batch_mse) / max(alpha)), colour = "#24323d", linewidth = 0.8) +
+  geom_vline(xintercept = (1:2) * trace_em$recipe$steps_per_pass, linetype = "dashed",
+             colour = "grey60") +
+  scale_y_log10() +
+  labs(title = "Batch error and step schedule",
+       subtitle = "points: error of each batch; line: cosine step (rescaled)",
+       x = "Batch", y = "Batch error (log)")
+```
+
+k-means takes a few long jumps; e-means takes many short steps, large at first and tiny in the last
+pass. Both end in the same place (MSE `r round(cluster_mse(X1, trace_em$centers), 3)` versus
+`r round(cluster_mse(X1, trace_ll$centers), 3)`): on such a small, clear problem e-means has nothing
+to gain. Its ground is large problems (case B).
+
+### 5 · Case A: reducing the colors of an image {#p1-5}
+
+Each pixel is a point with three coordinates (red, green, blue in $[0, 1]$). Clustering the pixels
+and painting each one with the color of its centroid gives the best $k$-color palette in the MSE
+sense. We build a synthetic landscape so the vignette needs no external image.
+
+```{r p5-image}
+h <- 120; w <- 180
+yy <- matrix(rep(seq(0, 1, length.out = h), w), h)    # 0 top, 1 bottom
+xx <- matrix(rep(seq(0, 1, length.out = w), each = h), h)
+img <- array(0, c(h, w, 3))
+img[, , 1] <- 0.95 - 0.5 * yy; img[, , 2] <- 0.55 - 0.2 * yy; img[, , 3] <- 0.45 + 0.4 * yy
+paint_region <- function(img, mask, rgb, noise = 0.03) {
+  for (ch in 1:3) {
+    layer <- img[, , ch]
+    layer[mask] <- pmin(pmax(rgb[ch] + noise * rnorm(sum(mask)), 0), 1)
+    img[, , ch] <- layer
+  }
+  img
+}
+set.seed(5)
+img <- paint_region(img, (xx - 0.7)^2 + ((yy - 0.35) * 0.66)^2 < 0.012, c(1, 0.9, 0.4))  # sun
+img <- paint_region(img, yy > 0.62 + 0.08 * sin(9 * xx) + 0.05 * sin(23 * xx),
+                    c(0.2, 0.5, 0.25))                                                   # hills
+img <- paint_region(img, yy > 0.85, c(0.1, 0.3, 0.6))                                    # sea
+pixels <- matrix(img, ncol = 3, dimnames = list(NULL, c("red", "green", "blue")))
+dim(pixels)
+```
+
+```{r p5-fit}
+set.seed(2026)
+start8 <- pixels[sample.int(nrow(pixels), 8), ]
+set.seed(2026)
+pal_em <- emeans(pixels, k = 8, nepochs = 3, init = start8)
+pal_km <- lloyd_kmeans(pixels, start8, iter = 25)
+tab(data.frame(method = c("e-means, 3 passes", "k-means, 25 iterations"),
+               MSE = signif(c(cluster_mse(pixels, pal_em$centers),
+                              cluster_mse(pixels, pal_km$centers)), 4)),
+    caption = "8-color palette")
+```
+
+```{r p5-show, fig.height = 2.4}
+show <- function(C, labels, title) {
+  arr <- array(pmin(pmax(C[labels, , drop = FALSE], 0), 1), dim = dim(img))
+  plot(as.raster(arr)); title(title, cex.main = 0.9)
+}
+op <- par(mfrow = c(1, 3), mar = c(0.5, 0.5, 2, 0.5))
+show(pixels, seq_len(nrow(pixels)), "Original")
+show(pal_km$centers, nearest_centroid(pixels, pal_km$centers)$cluster, "k-means, 8 colors")
+show(pal_em$centers, predict(pal_em, pixels), "e-means, 8 colors")
+par(op)
+```
+
+**How many colors? Choosing $k$.** e-means does not choose $k$ for you. The **elbow curve** shows
+where adding groups stops paying off:
+
+```{r p5-elbow, fig.height = 3.4}
+ks <- c(2, 4, 8, 16, 32)
+elbow <- data.frame(k = ks, mse = sapply(ks, function(k) {
+  set.seed(1); cluster_mse(pixels, emeans(pixels, k, nepochs = 3)$centers)
+}))
+ggplot(elbow, aes(k, mse)) +
+  geom_line(colour = COL_EM, linewidth = 0.9) + geom_point(colour = COL_EM, size = 2.5) +
+  scale_x_continuous(trans = "log2", breaks = ks) + scale_y_log10() +
+  labs(title = "Each doubling of k reduces the error", x = "Number of colors k (log2)",
+       y = "MSE (log)")
+```
+
+<div class="box box-warn">
+**A small problem.** An image like this is small: e-means works, but k-means is already fast. The
+big advantage of e-means comes with lots of data, many dimensions and many groups.
+</div>
+
+### 6 · Case B: many vectors, many groups {#p1-6}
+
+Similarity-search systems store millions of high-dimensional vectors (*embeddings*) and summarize
+them first with hundreds or thousands of centroids (**vector quantization**): a query only checks the
+nearest groups. This is the setting e-means was designed for. We simulate 22,000 vectors of
+dimension 32 from 400 components of unequal weight, each close to a low-dimensional subspace, ask
+for $k = 128$ and keep 2,000 vectors aside as new data.
+
+```{r p6-data}
+simulate_embeddings <- function(n, d = 32, m = 400, dim_int = 4, seed = 1) {
+  set.seed(seed)
+  comp <- sample.int(m, n, replace = TRUE, prob = rgamma(m, 2))
+  x <- matrix(rnorm(m * d), m)[comp, ] + 0.05 * matrix(rnorm(n * d), n)
+  for (j in unique(comp)) {
+    i <- which(comp == j)
+    basis <- matrix(rnorm(dim_int * d), dim_int) / sqrt(d)
+    x[i, ] <- x[i, ] + matrix(rnorm(length(i) * dim_int), ncol = dim_int) %*% basis
+  }
+  x
+}
+V <- simulate_embeddings(22000)
+train <- V[1:20000, ]; test <- V[20001:22000, ]
+```
+
+**How many passes?** From the same initial centroids we record the error of k-means after each
+iteration (`lloyd_kmeans()` stores in `mse` the error at the start of each iteration) and fit e-means
+with 1, 2, 3 and 5 passes.
+
+```{r p6-passes}
+set.seed(10)
+start128 <- train[sample.int(nrow(train), 128), ]
+km <- lloyd_kmeans(train, start128, iter = 26)
+curve_km <- km$mse[-1]                                    # error after 1..25 iterations
+passes <- c(1, 2, 3, 5)
+fits <- lapply(passes, function(T) { set.seed(10); emeans(train, 128, nepochs = T, init = start128) })
+res <- data.frame(passes = passes,
+                  train_mse = sapply(fits, function(f) cluster_mse(train, f$centers)),
+                  test_mse = sapply(fits, function(f) cluster_mse(test, f$centers)))
+res$vs_kmeans25 <- sprintf("%+.2f%%", 100 * (res$test_mse / cluster_mse(test, km$centers) - 1))
+tab(res, digits = 4, caption = "e-means with T passes (last column: new-data error vs k-means with 25 iterations)")
+it_T1 <- which(curve_km <= res$train_mse[1])[1]
+first_win <- passes[which(res$train_mse < curve_km[25])[1]]
+```
+
+```{r p6-plot, fig.height = 3.8}
+ggplot() +
+  geom_line(data = data.frame(p = 1:25, mse = curve_km), aes(p, mse, colour = "k-means (Lloyd)"),
+            linewidth = 0.9) +
+  geom_hline(yintercept = curve_km[25], linetype = "dashed", colour = COL_KM) +
+  geom_point(data = res, aes(passes, train_mse, colour = "e-means"), size = 3) +
+  scale_colour_manual(values = c("k-means (Lloyd)" = COL_KM, "e-means" = COL_EM), name = NULL) +
+  coord_cartesian(ylim = range(c(res$train_mse, curve_km[-(1:2)]))) +
+  labs(title = "e-means needs far fewer passes than k-means", x = "Passes over the data",
+       y = "Training MSE")
+```
+
+`r if (is.na(it_T1)) "With a single pass, e-means already beats the error of k-means after 25 iterations." else sprintf("With a single pass, e-means is where k-means is after %d iterations%s.", it_T1, if (is.na(first_win)) "" else sprintf(", and with %d passes it beats 25 iterations of k-means", first_win))`
+The k-means curve explains why: it advances quickly and then almost stalls, while e-means starts at
+or below that plateau. Results depend on the seed: for a serious comparison use the same `init` and
+several seeds.
+
+**Dead clusters and revival.** With a random start, some centroids land in nearly empty regions and
+can lose all their points. Revival (on by default when $d > 2$) relocates them;
+`unused_threshold = 0` turns it off.
+
+```{r p6-revival}
+nearly_empty <- function(f) sum(tabulate(predict(f, train), 128) < 0.1 * nrow(train) / 128)
+set.seed(10); on  <- emeans(train, 128, nepochs = 3, init = start128)
+set.seed(10); off <- emeans(train, 128, nepochs = 3, init = start128, unused_threshold = 0)
+tab(data.frame(revival = c("on (default)", "off"), revived = c(on$n_splits, off$n_splits),
+               nearly_empty = c(nearly_empty(on), nearly_empty(off)),
+               MSE = round(c(cluster_mse(train, on$centers), cluster_mse(train, off$centers)), 4)),
+    caption = "Effect of revival (nearly empty: less than 10% of the mean size)")
+```
+
+**Changing the recipe.** `batch_law` chooses between the two fitted laws, `batch_size` fixes the
+batch (the step adapts) and `alpha0` fixes the step too.
+
+```{r p6-recipe}
+variants <- list(automatic = list(), quality = list(batch_law = "quality"),
+                 batch_512 = list(batch_size = 512),
+                 batch_512_alpha_0.05 = list(batch_size = 512, alpha0 = 0.05))
+var_tab <- do.call(rbind, lapply(names(variants), function(nm) {
+  set.seed(10)
+  f <- do.call(emeans, c(list(train, 128, nepochs = 3, init = start128), variants[[nm]]))
+  data.frame(variant = nm, batch = f$recipe$batch_size, alpha0 = round(f$recipe$alpha0, 3),
+             moves = f$recipe$total_steps, MSE = round(cluster_mse(train, f$centers), 4))
+}))
+tab(var_tab, caption = "Recipe variants (3 passes)")
+```
+
+Here the variant with the lowest error is `r var_tab$variant[which.min(var_tab$MSE)]`. Changing the
+batch changes the number of moves and the result, not always in the same direction; a small fixed
+step makes the centroids advance too little. The automatic recipe is a good starting point.
+
+**Engines and threads.** Two engines run the same algorithm: `engine = "cpp"` (default) searches for
+the nearest centroid in 'C++' with 'BLAS' and 'OpenMP'; `engine = "R"` does it in base R, easier to
+read but slower. With the same random numbers they return the same centroids:
+
+```{r p6-engines}
+set.seed(3); a <- emeans(train, 64, nepochs = 2, engine = "R")
+set.seed(3); b <- emeans(train, 64, nepochs = 2, engine = "cpp")
+all.equal(a$centers, b$centers)
+c(R_engine = a$time, cpp_engine = b$time)
+nearest_centroid(test[1:3, ], b$centers, threads = 1)
+```
+
+<div class="box box-tip">
+**Threads.** Set them per call with `threads` or for the session with
+`options(emeansRcpp.threads = n)`; by default the 'OpenMP' default is used, which honors
+`OMP_THREAD_LIMIT`. `predict()`, `nearest_centroid()` and `cluster_mse()` accept the same arguments.
+</div>
+
+### 7 · When the start fails {#p1-7}
+
+Like k-means, e-means can get stuck in a **local minimum**. We see it with 25 well separated groups on
+a grid and $k = 25$, comparing a random start with a k-means++ start over 10 seeds.
+
+```{r p7-runs}
+set.seed(0)
+grid <- 4 * as.matrix(expand.grid(0:4, 0:4))
+X5 <- grid[sample.int(25, 20000, replace = TRUE), ] + matrix(rnorm(40000, sd = 0.6), ncol = 2)
+mse_ok <- cluster_mse(X5, lloyd_kmeans(X5, grid, 25)$centers)      # correct solution
+runs <- do.call(rbind, lapply(1:10, function(s) {
+  set.seed(s); rnd <- X5[sample.int(nrow(X5), 25), ]
+  set.seed(s); pp <- kmeanspp_init(X5, 25)
+  set.seed(s); e_rnd <- emeans(X5, 25, nepochs = 3, init = rnd)
+  set.seed(s); e_pp <- emeans(X5, 25, nepochs = 3, init = pp)
+  data.frame(seed = s,
+             method = c("k-means, random start", "e-means, random start", "e-means, k-means++ start"),
+             mse = c(cluster_mse(X5, lloyd_kmeans(X5, rnd, 25)$centers),
+                     cluster_mse(X5, e_rnd$centers), cluster_mse(X5, e_pp$centers)))
+}))
+runs$method <- factor(runs$method, levels = unique(runs$method))
+```
+
+```{r p7-plot, fig.height = 3.8}
+ggplot(runs, aes(method, mse, colour = method)) +
+  geom_hline(yintercept = mse_ok, linetype = "dashed") +
+  geom_jitter(width = 0.12, height = 0, size = 2.2, alpha = 0.8, show.legend = FALSE) +
+  scale_colour_manual(values = c(COL_KM, COL_EM, "#c96b00")) +
+  labs(title = "A random start traps both methods", subtitle = "dashed line: correct solution",
+       x = NULL, y = "Final MSE")
+```
+
+Median error: `r paste(sprintf("%s %.3f", levels(runs$method), tapply(runs$mse, runs$method, median)), collapse = "; ")`
+(correct solution: `r round(mse_ok, 3)`).
+
+<div class="box box-warn">
+**e-means does not avoid local minima**, and the paper does not claim it does: its advantage is
+reaching a good solution sooner. A better start helps (`init = kmeanspp_init(x, k)`); with many
+separated groups, try several starts and keep the one with the lowest `cluster_mse()`.
+</div>
+
+### 8 · Working like kmeans() {#p1-8}
+
+A fit of `emeans()` is also a `kmeans` object: it has the nine components of `stats::kmeans()`,
+with the same meaning, plus its own. Code written for `kmeans()` works unchanged.
+
+```{r p8-compare}
+set.seed(11)
+fit_em <- emeans(X1, 6, nepochs = 3)
+set.seed(11)
+fit_km <- kmeans(X1, 6, nstart = 5)
+class(fit_em)
+shared <- names(fit_km)
+setdiff(shared, names(fit_em))         # nothing is missing
+first <- function(fit) sapply(shared, function(nm)
+  paste(format(head(fit[[nm]], 2), digits = 4), collapse = ", "))
+meaning <- c("group of each point", "centroids (k x d)", "total sum of squares",
+             "within-group sum of squares, per group", "sum of withinss",
+             "totss - tot.withinss", "points per group",
+             "iterations (kmeans) / passes (emeans)", "error code (0 = none)")
+tab(data.frame(component = shared, meaning = meaning, kmeans = first(fit_km),
+               emeans = first(fit_em)),
+    row.names = FALSE, caption = "The components of kmeans() in both fits (first values)")
+```
+
+Both find the same six groups, so the sums of squares agree; `kmeans()` used 5 starts and e-means 3
+passes from one start.
+
+```{r p8-generic}
+# A function written for kmeans() objects, applied to both fits:
+explained <- function(km) round(100 * km$betweenss / km$totss, 1)
+c(kmeans = explained(fit_km), emeans = explained(fit_em))
+head(fitted(fit_em))                   # the centroid of each point (stats::fitted)
+head(fitted(fit_em, "classes"))        # its group
+all.equal(fit_em$tot.withinss, sum((X1 - fitted(fit_em))^2))
+```
+
+**`k` can be the initial centroids**, like `centers` in `kmeans()`: `emeans(x, centers_matrix)`.
+
+**Labels: final or last pass.** During the last pass e-means assigns every point while the
+centroids are still moving; at the end each centroid becomes the mean of its points. By default
+(`final_assign = TRUE`) `emeans()` then assigns every point to the returned centroids, so `cluster`,
+`size` and `withinss` describe them exactly, as in `kmeans()`. The labels of the last pass, the ones
+the reference implementation returns, stay in `last_pass_cluster`:
+
+```{r p8-labels}
+mean(fit_em$cluster == fit_em$last_pass_cluster)   # almost all agree
+```
+
+The final assignment costs one more pass over the data. When only the centroids are needed (for
+example to build an index), `final_assign = FALSE` skips it; `cluster` then holds the last-pass
+labels.
+
+<div class="box box-tip">
+**From kmeans() to emeans().** Replace `kmeans(x, k, nstart = 10, iter.max = 25)` by
+`emeans(x, k, nepochs = 3)` and keep the rest of the code: `$cluster`, `$centers`, `$size`,
+`$withinss`, `$betweenss / $totss`, `fitted()` and `predict()` behave the same way.
+</div>
+
+### 9 · Every option of the reference implementation {#p1-9}
+
+`emeansRcpp` offers every option of `NumpyEmeans`, the official implementation, and Part 2 checks
+that each one gives the same result. This section shows what each option is for, with the
+vectors of case B.
+
+**Fractional passes.** The number of passes does not have to be whole. With `nepochs = 1.5`,
+e-means makes a half pass over the first rows of a random order and then a full pass, whose
+assignments give the closing means; with `nepochs = 0.5` it uses only a random half of the data.
+`emeans_recipe()` shows the plan:
+
+```{r p9-plan}
+emeans_recipe(nrow(train), 128, ncol(train), nepochs = 1.5)$epoch_rows
+emeans_recipe(nrow(train), 128, ncol(train), nepochs = 0.5)$epoch_rows
+```
+
+```{r p9-fractional}
+frac <- c(0.5, 1, 1.5, 2, 2.5, 3)
+fr <- data.frame(passes = frac, t(sapply(frac, function(T) {
+  set.seed(10)
+  f <- emeans(train, 128, nepochs = T, init = start128, final_assign = FALSE)
+  c(updates = f$recipe$total_steps, test_mse = cluster_mse(test, f$centers))
+})))
+tab(transform(fr, test_mse = signif(test_mse, 4)),
+    caption = "Fractional budgets fill the gaps between whole passes")
+```
+
+Each budget has its own recipe (the scaling laws depend on the number of passes, so the batch and the
+step change with it), which is why the number of updates is not proportional to the passes. Here the
+new-data error goes from `r signif(fr$test_mse[fr$passes == 1], 4)` with one pass to
+`r signif(fr$test_mse[fr$passes == 1.5], 4)` with 1.5 and `r signif(fr$test_mse[fr$passes == 2], 4)`
+with two: a fractional budget is a way to spend exactly the time available, not a shortcut.
+
+**Following the fit: `verbose` and `iteration_stats`.** `verbose = TRUE` prints the plan and one line
+per pass, as the reference does; `iteration_stats` keeps the same numbers:
+
+```{r p9-verbose}
+set.seed(10)
+fit_v <- emeans(train, 128, nepochs = 1.5, init = start128, verbose = TRUE)
+fit_v$iteration_stats
+```
+
+`obj` is the sum of squared distances measured while the centroids move (the *moving-pass
+objective*, also in `fit_v$obj`), `mse` the same divided by the rows of the pass, and
+`imbalance_factor` is $k \sum_j n_j^2 / n^2$: 1 when all groups have the same size, larger when some
+groups take most points.
+
+**Spherical e-means (cosine similarity).** When only the direction of the vectors matters, as with
+text or image embeddings compared by cosine similarity, `spherical = TRUE` clusters unit vectors:
+each point goes to the centroid with the largest inner product and the centroids are unit vectors.
+The rows must be normalized first.
+
+```{r p9-spherical}
+unit_rows <- function(m) m / sqrt(rowSums(m^2))
+train_u <- unit_rows(train); test_u <- unit_rows(test)
+set.seed(4)
+sph <- emeans(train_u, 64, nepochs = 3, spherical = TRUE)
+range(sqrt(rowSums(sph$centers^2)))               # unit centroids
+head(predict(sph, test_u, distance = TRUE), 3)     # distance = cosine similarity
+set.seed(4)
+euc <- emeans(train_u, 64, nepochs = 3)            # ordinary e-means on the same unit vectors
+mean_cos <- function(f) mean(apply(tcrossprod(test_u, unit_rows(f$centers)), 1, max))
+c(spherical = mean_cos(sph), euclidean = mean_cos(euc))
+```
+
+Both give a similar mean cosine similarity between new points and their best centroid; the spherical
+version optimizes it directly and returns centroids ready for an inner-product index.
+
+**Training on a subset: `max_points_per_centroid`.** Like `faiss.Kmeans`, `emeans()` can train on a
+random subset of `max_points_per_centroid * k` rows when the data are larger. The final assignment
+still labels every row.
+
+```{r p9-subset}
+set.seed(10)
+sub <- emeans(train, 128, nepochs = 3, init = start128, max_points_per_centroid = 64)
+length(sub$train_rows)                 # 64 * 128 rows used for training
+length(sub$cluster)                    # every row has a group
+c(subset = cluster_mse(test, sub$centers), all_rows = cluster_mse(test, fits[[3]]$centers))
+```
+
+Training on `r round(100 * length(sub$train_rows) / nrow(train))`% of the rows changes the new-data error
+from `r signif(cluster_mse(test, fits[[3]]$centers), 4)` to `r signif(cluster_mse(test, sub$centers), 4)`
+for a proportional saving of time. The option pays off when $n$ is much larger than $k$ times a few
+hundred, as with millions of vectors.
+
+**Distances to the centroids.** `predict(fit, x, distance = TRUE)` returns the group and the squared
+distance (the cosine similarity for a spherical fit), as `assign()` in the reference. Large
+distances flag atypical points:
+
+```{r p9-distance}
+d_test <- predict(fits[[3]], test, distance = TRUE)
+head(d_test, 3)
+quantile(d_test$distance, c(0.5, 0.99))
+```
+
+### 10 · Data that does not fit in memory {#p1-10}
+
+`emeans()` needs the whole matrix in memory. When the data live in a file or a database too large to
+load, the **caller-driven interface** runs the same algorithm while you supply the rows batch by
+batch: `emeans_begin()` creates the state, `emeans_accumulate()` assigns rows (a batch may arrive in
+several pieces), `emeans_update()` applies a complete batch, `emeans_end_epoch()` closes a pass and
+`emeans_finalize()` returns the centroids. They mirror the methods `begin`, `accumulate`, `update`,
+`end_epoch` and `finalize` of the reference.
+
+To simulate a large file, we write the training vectors to disk in random order, one row after
+another, and read them back in batches without ever loading the whole file.
+
+```{r p10-file}
+path <- tempfile(fileext = ".bin")
+set.seed(21)
+con <- file(path, "wb"); writeBin(as.vector(t(train[sample.int(nrow(train)), ])), con); close(con)
+read_rows <- function(con, m) matrix(readBin(con, "double", m * ncol(train)), ncol = ncol(train),
+                                     byrow = TRUE)
+c(rows = nrow(train), megabytes = round(file.size(path) / 2^20, 1))
+```
+
+```{r p10-stream}
+set.seed(10)
+s <- emeans_begin(n = nrow(train), init = start128, nepochs = 3)
+s                                                   # the plan and the next batch
+for (pass in seq_along(s$recipe$epoch_rows)) {
+  con <- file(path, "rb")                           # each pass reads the file from the start
+  left <- s$recipe$epoch_rows[pass]
+  while (left > 0) {
+    b <- emeans_status(s)$expected_batch            # rows the next update needs
+    emeans_accumulate(s, read_rows(con, b))
+    emeans_update(s)
+    left <- left - b
+  }
+  close(con)
+  emeans_end_epoch(s)
+}
+streamed <- emeans_finalize(s)
+streamed
+unlink(path)
+c(streamed = cluster_mse(test, streamed$centers), in_memory = cluster_mse(test, fits[[3]]$centers))
+```
+
+Only one batch of the file is in memory at a time. The result is as good as the in-memory fit; it is not
+identical because the order of the rows differs: here the file was shuffled once, while `emeans()`
+shuffles in every pass. With the same order both are the same algorithm, and the package tests
+check that they give the same centroids.
+
+<div class="box box-warn">
+**Order matters.** e-means assumes each batch is a random sample of the data. If the file is sorted
+(by date, by category), shuffle it once before training, or read its blocks in a random order in
+every pass. Each pass must supply exactly `recipe$epoch_rows[pass]` rows: the functions stop with
+an explanatory error otherwise.
+</div>
+
+### 11 · Reproducibility and random numbers {#p1-11}
+
+e-means uses randomness for the initial centroids, the order of each pass and the choice of the
+cluster to split when reviving. By default it uses R's current stream, so `set.seed()` makes a fit
+reproducible; the package never sets the seed itself.
+
+```{r p8-seed}
+set.seed(99); f1 <- emeans(X1, 6, nepochs = 3)
+set.seed(99); f2 <- emeans(X1, 6, nepochs = 3)
+identical(f1$centers, f2$centers)
+```
+
+A source of randomness is a list of functions (`init`, `perm`, `unif` and, for
+`max_points_per_centroid`, `subset`), so you can supply your own, for example to always go through
+the data in the same order:
+
+```{r p8-custom}
+fixed_order <- list(name = "fixed order",
+                    init = function(n, k) seq_len(k),       # the first k points
+                    perm = function(epoch, n) seq_len(n),   # no shuffling
+                    unif = function(k) stats::runif(k))
+emeans(X1, 6, nepochs = 2, rng = fixed_order)
+```
+
+`rng_numpy(seed)` makes `emeans()` use exactly the random numbers of the official Python
+implementation (it needs **reticulate** and NumPy). Part 2 uses it to compare both languages result
+by result.
+
+### 12 · Tips, common mistakes and exercises {#p1-12}
+
+| | e-means (`emeans()`) | k-means (`kmeans()`, `lloyd_kmeans()`) |
+|---|---|---|
+| Passes for a good solution | 1–3 on large problems | 10–25 or more |
+| Cost of each pass | Similar (somewhat higher, because of batches) | Similar |
+| What you choose | $k$ and the number of passes | $k$, iterations and start |
+| Empty clusters | Revived (if $d > 2$) | `kmeans()` warns; they stay empty |
+| Small problems or 2-D | No clear advantage | Enough and simpler |
+| Local minima from a bad start | Not solved (use k-means++) | Not solved (use `nstart` or k-means++) |
+| Result | A `kmeans` object, plus logs | A `kmeans` object |
+| Data larger than memory | `emeans_begin()` and friends, or `max_points_per_centroid` | Not supported |
+| Cosine similarity | `spherical = TRUE` | Not supported |
+
+<div class="box box-key">
+**Rule of thumb.** With lots of data, moderate or high dimension and many groups, use `emeans()` with
+`nepochs` between 2 and 5. If the problem is small, if `kmeans()` is enough or if the challenge is the
+start, stay with k-means.
+</div>
+
+**Common mistakes.** Comparing methods with a single seed; using `last_pass_cluster` as if it were
+the final assignment (use `cluster` or `predict()`); not scaling variables with different units (use
+`scale()`); forgetting to normalize the rows before `spherical = TRUE`; supplying sorted data to the
+caller-driven interface; assuming more passes are always better ($T$ also changes the batch and the
+step); expecting e-means to fix a bad start.
+
+**Exercises.**
+
+1. In case B, repeat the comparison with 5 seeds and the same `init`. Does the conclusion change?
+2. In case A, compare the 8-color palette of e-means with `kmeans(pixels, 8, nstart = 5)`.
+3. Scale `datasets::quakes` with `scale()` and group the earthquakes with `emeans(z, 6)`. What does each
+   group describe? Compare `fit$betweenss / fit$totss` with that of `kmeans(z, 6, nstart = 10)`.
+4. In section 10, read the blocks of the file in a different random order in every pass. Does the
+   error get closer to that of `emeans()`?
+
+## Part 2 · Comparison with the Python reference
+
+**In this part:** [1 · How the comparison works](#p2-1) · [2 · How the port is built](#p2-2) ·
+[3 · Same random numbers, same result](#p2-3) · [4 · Every option of the reference](#p2-4) ·
+[5 · Following a divergence](#p2-5) · [6 · Independent random numbers](#p2-6) · [7 · Speed](#p2-7) ·
+[8 · Translating Python code to emeansRcpp](#p2-8) · [9 · Summary](#p2-9).
+
+### 1 · How the comparison works {#p2-1}
+
+The reference is the class `NumpyEmeans` of `faiss/contrib/e_means`, published by the authors of
+e-means (Python, 'NumPy' and 'Faiss', MIT license). R called Python through **reticulate** in the
+same process; the data were generated once in single precision and both languages received exactly
+the same values. Lloyd's algorithm and e-means started from the same centroids in both languages.
+
+<div class="box box-warn">
+**CRAN cannot run Python.** This part reads results stored in the package (`inst/extdata`), produced
+by the scripts summarized in [section 8](#p2-8); only the reading and plotting code below runs when
+the vignette is built.
+</div>
+
+```{r p2-read}
+env   <- read.csv(ext("benchmark_environment.csv"))
+exact <- read.csv(ext("equivalence_exact.csv"))
+trace <- read.csv(ext("equivalence_trace.csv"))
+seeds <- read.csv(ext("equivalence_seeds.csv"))
+opts  <- read.csv(ext("equivalence_options.csv"))
+bench <- read.csv(ext("benchmark.csv"))
+env$value[env$key == "blas"] <- basename(env$value[env$key == "blas"])
+tab(env, caption = "Machine and software used for the comparison")
+```
+
+Two differences cannot be removed: 'Faiss' computes in single precision (float32) and R in double
+precision (float64), and each side uses its own 'BLAS'.
+
+### 2 · How the port is built {#p2-2}
+
+`emeansRcpp` follows Algorithm 1 of the paper and, where the paper leaves details open, the choices of
+the official code: the last incomplete batch is kept, the initial mass is $2^{-16}$, and donors for
+revival are drawn with the Gumbel trick.
+
+<div class="code-table">
+
+| Algorithm 1 | emeansRcpp (R) | NumpyEmeans (Python) |
+|---|---|---|
+| Lines 2–3: random start, almost zero mass | `rng$init()`, `N <- rep(2^-16, k)` | `train()`, `begin()` |
+| Lines 5–8: shuffle, assign the batch, $n_j$ and $s_j$ | `rng$perm()` and the assignment engine | `accumulate()` with `faiss.knn` |
+| Line 9: exponential moving averages | update of `mass`, `w` and the centroids | `_apply_statistics()` |
+| Lines 10–11: revival every 5 batches | `revive_dead()` | `_choose_splits()`, `_apply_splits()` |
+| Line 12: mean of the last pass | `pass_sums / pass_counts` | `finalize()` |
+| Scaling laws | `emeans_recipe()` | `_resolve_recipe()`, `_step_law()` |
+| Plan of the passes (fractional budgets) | `emeans_recipe()$epoch_rows` | `_epoch_rows()` |
+| Cosine schedule | `emeans_alpha()` | `_scheduled_alpha()` |
+| Spherical mode | `spherical = TRUE`, `normalize_rows()` | `spherical=True`, `normalize_into()` |
+| Training subset | `max_points_per_centroid`, `rng$subset()` | `_training_subset()` |
+
+</div>
+
+Like `NumpyEmeans`, the R port is organized as a **life cycle**: `emeans_begin()` creates the state,
+`emeans_accumulate()` assigns rows to a fixed snapshot of the centroids, `emeans_update()` applies
+the batch and revives clusters, `emeans_end_epoch()` closes a pass and `emeans_finalize()` computes
+the closing means. `emeans()` is a loop over these same functions, so the in-memory and the
+caller-driven interfaces share every line of the algorithm.
+
+The algorithm itself is written in R. Only the nearest-centroid search has two engines; the default
+one is a small 'C++' kernel that multiplies in blocks with R's 'BLAS', finds each minimum in parallel
+with 'OpenMP' and accumulates counts and sums in the same pass, as 'Faiss' does. `rng_numpy(seed)`
+reproduces the four uses of randomness of `NumpyEmeans`: the initial permutation, one permutation per
+pass with seed $(\text{seed} \cdot 1000003 + \text{pass}) \bmod 2^{32}$, the uniforms of the donor
+draw and the training subset of `max_points_per_centroid`.
+
+### 3 · Same random numbers, same result {#p2-3}
+
+```{r p2-exact}
+real <- exact[!grepl("^Control", exact$case), ]
+ctrl <- exact[grepl("^Control", exact$case), ]
+show_exact <- data.frame(
+  case = real$case, n = format(real$n, big.mark = ","), k = real$k, passes = real$passes,
+  MSE_Python = signif(real$mse_python, 7), MSE_R = signif(real$mse_r, 7),
+  max_center_diff = formatC(real$max_abs_center_diff, format = "e", digits = 1),
+  same_labels = sprintf("%.2f%%", 100 * real$same_labels),
+  agreement = ifelse(real$same_labels == 1, '<span class="ok">identical</span>',
+                     '<span class="warn">diverges after revival</span>'))
+tab(show_exact, caption = "emeansRcpp against NumpyEmeans with the same random numbers")
+diverged <- real[real$same_labels < 1, ]
+```
+
+In `r sum(real$same_labels == 1)` of the `r nrow(real)` cases R and Python agree to floating-point
+precision: centroids differ by about $10^{-6}$ (the precision of float32) and every label is the same,
+including a case with `r real$revivals_r[real$case == "d = 64, T = 3"]` revived clusters.
+`r if (nrow(diverged)) sprintf("In '%s' the error agrees to %d significant digits, but %.2f%% of the labels differ.", diverged$case[1], floor(-log10(abs(diverged$mse_r[1] / diverged$mse_python[1] - 1))), 100 * (1 - diverged$same_labels[1])) else ""`
+
+### 4 · Every option of the reference {#p2-4}
+
+The cases above use the default options. The next ones exercise, with the same random numbers, every
+option of `NumpyEmeans`: fractional budgets above and below one pass, both batch laws, a batch size
+and step given by hand, a training subset, forced revival and spherical clustering. Each row
+compares the plan (rows per pass, batch and step), the rows used for training, the last-pass labels,
+the centroids, the objective of every pass and the number of revivals.
+
+```{r p2-options}
+ok <- function(z) ifelse(z, '<span class="ok">same</span>', '<span class="warn">differs</span>')
+tab(data.frame(case = opts$case, n = format(opts$n, big.mark = ","), d = opts$d, k = opts$k,
+               passes = opts$passes, plan = ok(opts$same_plan), training_rows = ok(opts$same_na_rows),
+               same_labels = sprintf("%.3f%%", 100 * opts$same_labels),
+               max_center_diff = formatC(opts$max_abs_center_diff, format = "e", digits = 1),
+               objective_rel_diff = formatC(opts$max_rel_obj_diff, format = "e", digits = 0),
+               revivals = sprintf("%d / %d", opts$revivals_r, opts$revivals_python)),
+    caption = "Every option of the reference, same random numbers (revivals: R / Python)")
+```
+
+In all `r nrow(opts)` cases the plan, the training rows and the number of revivals are the same, the
+objective of every pass agrees to `r formatC(max(opts$max_rel_obj_diff), format = "e", digits = 0)`
+in relative terms and the centroids to float32 precision.
+`r if (any(opts$same_labels < 1)) sprintf("At most %.3f%% of the labels differ (case '%s'), from float32 versus float64 rounding of nearly equidistant points.", 100 * max(1 - opts$same_labels), opts$case[which.min(opts$same_labels)]) else "Every label is the same."`
+The table was produced by calling `NumpyEmeans` with each option and
+`emeans(..., rng = rng_numpy(seed), final_assign = FALSE)` with the same one, on the same data.
+
+### 5 · Following a divergence batch by batch {#p2-5}
+
+```{r p2-trace, fig.height = 3.6}
+rev_batches <- trace$batch[trace$revivals > 0]
+first <- trace$batch[which(trace$max_abs_center_diff > 1e-3)[1]]
+ggplot(trace, aes(batch, pmax(max_abs_center_diff, 1e-8))) +
+  geom_vline(xintercept = rev_batches, colour = "#c96b00", linetype = "dotted") +
+  geom_line(colour = COL_R) + geom_point(colour = COL_R, size = 1.4) +
+  scale_y_log10() +
+  labs(title = "R and Python move together until the first revival",
+       subtitle = "dotted lines: batches with revival",
+       x = "Batch", y = "max |C_R - C_Python| (log)")
+```
+
+Both runs move together, with differences of order $10^{-6}$, until batch `r first`, right after the
+first revival. A revived cluster is placed right next to its donor (relative distance $10^{-4}$), so the
+points around them are almost equidistant from both; the last bit of rounding, different in float32
+and float64, decides where each goes. From then on each run follows its own, equally valid, path.
+
+The **control** row of the stored results compares the Python reference with itself, after moving the
+data by one unit in the last place (the smallest change a float32 number allows): it changes
+`r sprintf("%.2f%%", 100 * (1 - ctrl$same_labels))` of the labels.
+`r if (nrow(diverged) == 1 && abs(ctrl$mse_r - diverged$mse_r) < 1e-8 * diverged$mse_r) "In fact, the perturbed Python run lands on exactly the same solution as the R run: the R result is one of the paths the reference itself follows under the smallest possible perturbation." else ""`
+
+<div class="box box-key">
+**Conclusion.** `emeansRcpp` reproduces the official reference. Where a difference appears, it comes from
+the numerical sensitivity of the algorithm itself after a revival, which the reference also shows
+under a minimal perturbation, and it does not affect the quality of the solution.
+</div>
+
+### 6 · Independent random numbers {#p2-6}
+
+With each language using its own generator (R's stream, NumPy's), the question is whether both produce
+solutions of the same quality: 100,000 vectors of dimension 64, $k = 256$, 10 seeds, same initial
+centroids per seed.
+
+```{r p2-seeds, fig.height = 3.6}
+em <- seeds[seeds$method == "e-means", ]
+ggplot(em, aes(factor(passes), mse_test, colour = language)) +
+  geom_point(position = position_jitterdodge(jitter.width = 0.12, dodge.width = 0.6, seed = 1),
+             size = 2, alpha = 0.8) +
+  scale_colour_manual(values = c(Python = COL_PY, R = COL_R), name = NULL) +
+  labs(title = "Same quality in both languages", subtitle = "10 seeds per number of passes",
+       x = "e-means passes", y = "MSE on new data")
+wide <- reshape(em[, c("seed", "passes", "language", "mse_test")], idvar = c("seed", "passes"),
+                timevar = "language", direction = "wide")
+p_value <- wilcox.test(wide$mse_test.R, wide$mse_test.Python, paired = TRUE)$p.value
+```
+
+A paired Wilcoxon test over the `r nrow(wide)` pairs finds no systematic difference between languages
+(p = `r round(p_value, 2)`).
+
+<div class="box box-tip">
+**How to validate a re-implementation of an algorithm with randomness.** Share the random numbers with
+the reference; compare first a case without sensitive steps (it must agree to machine precision); if a
+divergence appears, find the first step where it happens; measure the sensitivity of the reference
+itself before blaming your code; and compare distributions with independent generators and several
+seeds.
+</div>
+
+### 7 · Speed {#p2-7}
+
+Each case generates the data once ($d = 64$) and measures, in both languages, Lloyd's algorithm with 25
+iterations and e-means with 1, 2 and 3 passes.
+
+```{r p2-bench}
+b <- aggregate(cbind(seconds, mse_test) ~ case + n + k + language + implementation + method + passes,
+               data = bench, FUN = median)
+engines <- b[b$case == "A" & b$language == "R", c("implementation", "method", "passes", "seconds")]
+b <- b[!grepl("R engine", b$implementation), ]
+b$algorithm <- ifelse(b$method == "Lloyd", "Lloyd 25", paste0("e-means T = ", b$passes))
+b$label <- sprintf("%s: n = %s, k = %d", b$case,
+                   ifelse(b$n >= 1e6, paste0(b$n / 1e6, "M"), paste0(b$n / 1e3, "k")), b$k)
+wide_t <- reshape(b[, c("label", "algorithm", "language", "seconds")], idvar = c("label", "algorithm"),
+                  timevar = "language", direction = "wide")
+ratio <- wide_t$seconds.R / wide_t$seconds.Python
+```
+
+```{r p2-bench-plot, fig.height = 5.4}
+b$algorithm <- factor(b$algorithm, levels = c("e-means T = 1", "e-means T = 2", "e-means T = 3", "Lloyd 25"))
+base <- 10^floor(log10(min(b$seconds)))       # on a log scale, bars start at the left edge
+ggplot(b, aes(y = algorithm, xmin = base, xmax = seconds, colour = language)) +
+  geom_linerange(position = position_dodge(width = 0.7), linewidth = 3.2) +
+  facet_wrap(~label, ncol = 2) +
+  scale_x_log10(labels = function(x) ifelse(is.na(x), "", formatC(x, format = "fg"))) +
+  scale_colour_manual(values = c(Python = COL_PY, R = COL_R), name = NULL) +
+  labs(title = "R and Python take the same time",
+       subtitle = "and e-means takes far less than Lloyd with 25 iterations",
+       x = "Seconds (log scale)", y = NULL)
+```
+
+```{r p2-speedup}
+ref <- b[b$method == "Lloyd", c("case", "language", "seconds", "mse_test")]
+names(ref)[3:4] <- c("lloyd_seconds", "lloyd_mse_test")
+e <- merge(b[b$method == "e-means", ], ref, by = c("case", "language"))
+e$speedup <- e$lloyd_seconds / e$seconds
+e$rel <- e$mse_test / e$lloyd_mse_test - 1
+two_three <- e[e$passes > 1, ]
+tab(data.frame(case = e$label, language = e$language, passes = e$passes,
+               speedup = sprintf("x%.1f", e$speedup), new_data_MSE = sprintf("%+.2f%%", 100 * e$rel))[
+                 order(e$case, e$passes, e$language), ],
+    row.names = FALSE, caption = "e-means against Lloyd with 25 iterations, within each language")
+```
+
+With the 'C++' engine, **emeansRcpp is as fast as 'Faiss'**: the R / Python time ratio has a median of
+`r round(median(ratio), 2)`. With 2–3 passes, e-means improves the new-data error of Lloyd with 25
+iterations in every case and language (by `r sprintf("%.1f%%", -100 * max(two_three$rel))` to
+`r sprintf("%.1f%%", -100 * min(two_three$rel))`) while being `r round(min(two_three$speedup), 1)` to
+`r round(max(two_three$speedup), 1)` times faster. The base R engine runs the same algorithm, only
+slower:
+
+```{r p2-engines}
+tab(engines[order(engines$method, engines$implementation), ], digits = 2, row.names = FALSE,
+    caption = "Case A (n = 100k, k = 256): R engines")
+```
+
+<div class="box box-warn">
+**One machine.** Timings come from the machine shown in section 1, large cases from a single run, and
+they varied between runs, especially in Python: read them as **parity**, not as R being faster. R
+computes in float64 and 'Faiss' in float32, so another 'BLAS' or CPU may change the ratio. They time
+the training, as `NumpyEmeans.train()` does; the final assignment that makes the result a `kmeans`
+object (section 8 of Part 1) adds one pass, and `final_assign = FALSE` skips it.
+</div>
+
+### 8 · Translating Python code to emeansRcpp {#p2-8}
+
+<div class="code-table">
+
+| Python (`faiss.contrib.e_means`) | R (`emeansRcpp`) |
+|---|---|
+| `em = NumpyEmeans(d, k, nepochs = 3, seed = 1)` | `fit <- emeans(x, k, nepochs = 3, rng = rng_numpy(1))` |
+| `C, labels = em.train(x)` | `fit$centers`, `fit$last_pass_cluster` (`fit$cluster`: final assignment) |
+| `em.train(x, init_centroids = C0)` | `emeans(x, C0)` or `emeans(x, k, init = C0)` |
+| `D, I = em.assign(x_new)` | `predict(fit, x_new, distance = TRUE)` |
+| `NumpyEmeans(..., nepochs = 1.5)` | `emeans(..., nepochs = 1.5)` |
+| `NumpyEmeans(..., spherical = True)` | `emeans(..., spherical = TRUE)` |
+| `NumpyEmeans(..., max_points_per_centroid = 256)` | `emeans(..., max_points_per_centroid = 256)` |
+| `NumpyEmeans(..., verbose = True)` | `emeans(..., verbose = TRUE)` |
+| `NumpyEmeans(..., unused_threshold = 0)` | `emeans(..., unused_threshold = 0)` |
+| `NumpyEmeans(..., batch_law = "quality")` | `emeans(..., batch_law = "quality")` |
+| `NumpyEmeans(..., batch_size = 4096, alpha0 = 0.3)` | `emeans(..., batch_size = 4096, alpha0 = 0.3)` |
+| `em.recipe["batch_size"]`, `em.recipe["epoch_rows"]` | `fit$recipe$batch_size`, `fit$recipe$epoch_rows` |
+| `em.obj`, `em.iteration_stats` | `fit$obj`, `fit$iteration_stats` |
+| `em.n_splits` | `fit$n_splits` |
+| `em.begin(n, C0)`, `em.accumulate(x_b)`, `em.update(stats)` | `s <- emeans_begin(n, C0)`, `emeans_accumulate(s, x_b)`, `emeans_update(s)` |
+| `em.end_epoch()`, `em.finalize()`, `em.current_centroids()` | `emeans_end_epoch(s)`, `emeans_finalize(s)`, `emeans_current_centroids(s)` |
+| `faiss.Kmeans(d, k, niter = 25)` | `lloyd_kmeans(x, centers, iter = 25)` |
+
+</div>
+
+The same comparison, written in Python and in R (not run here):
+
+```python
+import numpy as np
+from faiss.contrib.e_means import NumpyEmeans
+
+x = np.random.RandomState(0).randn(100_000, 64).astype("float32")
+em = NumpyEmeans(64, 256, nepochs=3, seed=1)
+centroids, labels = em.train(x)
+```
+
+```{r p2-reproduce, eval = FALSE}
+library(emeansRcpp)
+library(reticulate)
+np <- import("numpy", convert = FALSE)
+xp <- np$ascontiguousarray(np$random$RandomState(0L)$randn(100000L, 64L), dtype = "float32")
+x  <- py_to_r(xp)                                   # the same float32 values, as doubles
+fit <- emeans(x, 256, nepochs = 3, rng = rng_numpy(seed = 1))
+```
+
+On some systems, mixing the 'OpenMP' runtime of a pip-installed 'Faiss' with the one used by R in the
+same process fails; installing R, 'NumPy' and 'Faiss' from the same distribution (for example
+conda-forge) avoids it.
+
+### 9 · Summary {#p2-9}
+
+<div class="cards">
+<div class="card"><span class="big">`r sum(real$same_labels == 1)` / `r nrow(real)`</span><span class="small">cases identical to Python with the same random numbers</span></div>
+<div class="card"><span class="big">`r sum(opts$same_plan & opts$same_na_rows & opts$revivals_r == opts$revivals_python)` / `r nrow(opts)`</span><span class="small">options of the reference reproduced (plan, rows, revivals)</span></div>
+<div class="card"><span class="big">`r formatC(max(real$max_abs_center_diff[real$same_labels == 1]), format = "e", digits = 0)`</span><span class="small">largest centroid difference in those cases</span></div>
+<div class="card"><span class="big">`r sprintf("x%.2f", median(ratio))`</span><span class="small">median R / Python time ratio (parity)</span></div>
+<div class="card"><span class="big">`r sprintf("x%.0f–%.0f", min(two_three$speedup), max(two_three$speedup))`</span><span class="small">e-means (2–3 passes) faster than Lloyd with 25 iterations</span></div>
+</div>
+
+* **Same numbers:** with the same random numbers, the R port reproduces the official implementation,
+  for every one of its options; the only divergence is the numerical sensitivity of revival, shared by
+  the reference.
+* **Same quality:** with independent generators, no systematic difference between languages.
+* **Same speed:** the 'C++' engine makes R as fast as 'Faiss', from 100 thousand to 3 million vectors.
+
+# Glossary
+
+* **Batch:** the subset of points after which e-means moves the centroids once.
+* **Centroid:** the representative of a group, usually the mean of its points.
+* **Cosine schedule:** the rule that lowers the step from $\alpha_0$ to $0.1\,\alpha_0$ along half a
+  cosine period.
+* **Dead cluster:** a centroid that receives no points (or almost none).
+* **EMA (exponential moving average):** an average that gives less and less weight to older events.
+* **Engine:** the implementation of the nearest-centroid search (`"R"` or `"cpp"`).
+* **Imbalance factor:** $k \sum_j n_j^2 / n^2$; 1 when all groups have the same size.
+* **k-means++:** a way of choosing the initial centroids far from each other.
+* **Lloyd's algorithm:** classical k-means (assign every point, then recompute the means).
+* **MSE:** mean squared error, the quality measure of k-means and e-means.
+* **Pass (epoch):** one full sweep over the data.
+* **Revival:** relocating a dead cluster by splitting a crowded one.
+* **Scaling law:** a formula giving the batch size and the initial step from $n$, $k$ and the passes.
+* **Spherical clustering:** clustering of unit vectors by cosine similarity; centroids are unit vectors.
+* **ulp (unit in the last place):** the smallest difference between two consecutive floating-point
+  numbers.
+
+# References
+
+* Bessa, S., Mazaré, P.-E., Szilvasy, G., Touvron, H., Picard, D., Douze, M. and Jégou, H. (2026).
+  e-means: outperforming k-means (in one-tenth the epochs). arXiv:2611.09501.
+  <https://doi.org/10.48550/arXiv.2611.09501>
+* Reference implementation: `faiss/contrib/e_means`, <https://github.com/facebookresearch/faiss>
+  (MIT license).
+* Lloyd, S. (1982). Least squares quantization in PCM. *IEEE Transactions on Information Theory*,
+  28(2), 129–137.
+* Arthur, D. and Vassilvitskii, S. (2007). k-means++: the advantages of careful seeding.
+  *Proceedings of SODA 2007*, 1027–1035.

@@ -1,0 +1,43 @@
+Package: emeansRcpp
+Type: Package
+Title: Fast Mini-Batch k-Means Clustering with Exponential Moving Averages
+Version: 1.0.1.9000
+Authors@R: c(
+    person("Carlos", "Ortega", email = "cof@qualityexcellence.es",
+           role = c("aut", "cre")),
+    person("Meta Platforms, Inc. and affiliates", role = "cph",
+           comment = "reference implementation 'faiss/contrib/e_means' (MIT) that this port follows")
+  )
+Description: Clusters large data sets with e-means, the mini-batch k-means
+    algorithm of Bessa et al. (2026) <doi:10.48550/arXiv.2611.09501>. The
+    algorithm of Lloyd (1982) <doi:10.1109/TIT.1982.1056489> moves the centroids
+    once per pass over the data; e-means moves them after every batch, as the
+    ratio of two exponential moving averages (sums and counts of the points of
+    each cluster), with a step that follows a cosine schedule. Clusters that
+    lose their points are revived by splitting heavy ones, and the final
+    centroids are the means of the points assigned in the last pass. This
+    package ports the reference implementation of the authors, the 'Python'
+    class 'NumpyEmeans' in 'Faiss', Douze et al. (2024)
+    <doi:10.48550/arXiv.2401.08281>, without modifying the algorithm: with the
+    same random numbers, both give the same results up to rounding. In addition
+    to the basic algorithm, also available in the package 'emeans', it provides
+    the other options of the reference: a second law that chooses smaller
+    batches for data of low dimension, fractional passes, spherical (cosine)
+    clustering, training on a random subset, and training on data supplied in
+    chunks. Results are 'kmeans' objects, as returned by stats::kmeans().
+    Distances are computed in 'C++' with 'BLAS' and 'OpenMP'; an equivalent
+    engine in base R is included for teaching, with Lloyd's algorithm and
+    k-means++ seeding as baselines.
+License: MIT + file LICENSE
+URL: https://github.com/coforfe/emeansRcpp
+BugReports: https://github.com/coforfe/emeansRcpp/issues
+Encoding: UTF-8
+Language: en-US
+Depends: R (>= 4.1.0)
+Imports: Rcpp, stats
+LinkingTo: Rcpp
+Suggests: ggplot2, knitr, rmarkdown, reticulate, testthat (>= 3.0.0)
+VignetteBuilder: knitr
+Config/testthat/edition: 3
+Config/roxygen2/version: 8.1.0
+Config/roxygen2/markdown: TRUE
